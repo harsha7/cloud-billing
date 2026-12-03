@@ -14,6 +14,9 @@ Request body (POST JSON):
   {"mode": "decide", "auth_token": ..., "key": "aws:i-0abc", "decision": "keep"|"delete"|"done"|"",
    "label": "...", "note": "..."}                    -> save one decision (who/when from the token)
 
+  {"mode": "security", "auth_token": ..., "days": 90}  -> Oracle Linux 8/9 security advisories,
+                                                       AWS and OCI region outages (public feeds)
+
 Decisions env: DECISIONS_BUCKET = Cloud Storage bucket holding decisions.json
                JUMPCLOUD_CLIENT_IDS = comma-separated CloudSpend OIDC client IDs (default: both orgs)
 """
@@ -550,6 +553,213 @@ def decide(body, claims):
     raise RuntimeError("could not save the decision, please try again")
 
 
+# ---------- security & status: Oracle Linux advisories, AWS and OCI region events ----------
+import gzip
+import re
+import time
+from email.utils import parsedate_to_datetime
+
+_sec_cache = {}
+SEC_TTL = 900  # seconds
+AWS_STATUS = {"0": "resolved", "1": "informational", "2": "degradation", "3": "disruption"}
+OL_VERSIONS = ("8", "9")
+
+
+def _http_get(url, timeout=25):
+    import requests
+    r = requests.get(url, timeout=timeout, headers={"User-Agent": "CloudSpend/1.0 (+security dashboard)"})
+    return r
+
+
+def ol_advisories(days, errors):
+    """Oracle Linux 8/9 security advisories (ELSA) from the el-errata monthly archives."""
+    now = datetime.now(timezone.utc)
+    since = now - timedelta(days=days)
+    months, d = [], now.replace(day=1)
+    while True:
+        months.append(d.strftime("%Y-%B"))
+        if d <= since.replace(day=1):
+            break
+        d = (d - timedelta(days=1)).replace(day=1)
+    out, seen = [], set()
+    for m in months:
+        text = None
+        for url in (f"https://oss.oracle.com/pipermail/el-errata/{m}.txt.gz", f"https://oss.oracle.com/pipermail/el-errata/{m}.txt"):
+            try:
+                r = _http_get(url, timeout=40)
+                if r.status_code != 200:
+                    continue
+                raw = r.content
+                text = (gzip.decompress(raw) if url.endswith(".gz") and raw[:2] == b"\x1f\x8b" else raw).decode("utf-8", "replace")
+                break
+            except Exception as e:
+                errors.append(f"Oracle Linux errata {m}: {type(e).__name__}")
+        if text is None:
+            continue
+        for msg in re.split(r"\n(?=From el-errata at oss\.oracle\.com )", "\n" + text):
+            hm = re.search(r"^Subject: (.*(?:\n[ \t].*)*)", msg, re.M)
+            if not hm:
+                continue
+            subj = re.sub(r"\s+", " ", hm.group(1)).replace("[El-errata] ", "").strip()
+            sm = re.match(r"(ELSA-\d{4}-\d+)\s+(?:(Critical|Important|Moderate|Low):\s+)?Oracle Linux (\d+(?:\s*(?:,|and)\s*\d+)*)\s+(.+?)\s+security", subj)
+            if not sm:
+                continue
+            versions = sorted(set(re.findall(r"\d+", sm.group(3))), key=int)
+            versions = [v for v in versions if v in OL_VERSIONS]
+            if not versions:
+                continue
+            adv_id = sm.group(1)
+            key = (adv_id, tuple(versions))
+            if key in seen:
+                continue
+            dm = re.search(r"^Date: (.*)$", msg, re.M)
+            try:
+                when = parsedate_to_datetime(dm.group(1).strip()).astimezone(timezone.utc) if dm else None
+            except Exception:
+                when = None
+            if when and when < since:
+                continue
+            seen.add(key)
+            cm = re.search(r"Related CVEs:\s*\n(.*?)(?:\n\s*\n\s*\n|Description of changes:)", msg, re.S)
+            cves = sorted(set(re.findall(r"CVE-\d{4}-\d+", cm.group(1) if cm else "")))
+            out.append({"id": adv_id, "severity": sm.group(2) or "Unrated", "versions": versions,
+                        "package": sm.group(4).strip(), "title": subj, "cves": cves,
+                        "date": when.strftime("%Y-%m-%dT%H:%M:%SZ") if when else "",
+                        "url": f"https://linux.oracle.com/errata/{adv_id}.html"})
+    out.sort(key=lambda a: a["date"], reverse=True)
+    return out
+
+
+def _aws_region(arn, key):
+    m = re.match(r"arn:aws:health:([a-z0-9-]*):", arn or "")
+    reg = m.group(1) if m and m.group(1) else ""
+    if not reg:
+        m2 = re.search(r"-((?:[a-z]{2}|us-gov)-[a-z]+-\d)$", key or "")
+        reg = m2.group(1) if m2 else "global"
+    return reg
+
+
+AWS_SERVICE_NAMES = {"multipleservices": "Multiple services", "ec2": "EC2", "s3": "S3", "iam": "IAM", "rds": "RDS",
+                     "lambda": "Lambda", "apigateway": "API Gateway", "elb": "Elastic Load Balancing", "eks": "EKS",
+                     "ecs": "ECS", "dynamodb": "DynamoDB", "cloudfront": "CloudFront", "route53": "Route 53",
+                     "internetconnectivity": "Internet connectivity", "sso": "IAM Identity Center", "vpc": "VPC"}
+
+
+def _aws_service(key):
+    base = re.sub(r"-(?:[a-z]{2}|us-gov)-[a-z]+-\d$", "", key or "")
+    return AWS_SERVICE_NAMES.get(base, base.upper() if len(base) <= 4 else base.replace("-", " ").title())
+
+
+def _aws_event(e, key, active):
+    log = e.get("event_log") or []
+    last = log[-1] if log else {}
+    first_ts = int(float(e.get("date") or (log[0].get("timestamp") if log else 0) or 0))
+    last_ts = int(float(last.get("timestamp") or first_ts or 0))
+    status = AWS_STATUS.get(str(e.get("status")), "informational")
+    resolved = (not active) and (str(last.get("status")) == "0" or str(e.get("summary", "")).upper().startswith("[RESOLVED]"))
+    worst = max([int(x.get("status") or 0) for x in log] + [int(e.get("status") or 0)])
+    return {"id": e.get("arn") or f"{key}-{first_ts}", "region": _aws_region(e.get("arn"), key or e.get("service")),
+            "region_name": e.get("region_name") or "", "service": e.get("service_name") or _aws_service(key),
+            "summary": re.sub(r"^\[RESOLVED\]\s*", "", e.get("summary") or ""), "status": "resolved" if resolved else status,
+            "severity": AWS_STATUS.get(str(worst), "informational"), "active": bool(active and not resolved),
+            "started": datetime.fromtimestamp(first_ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if first_ts else "",
+            "updated": datetime.fromtimestamp(last_ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if last_ts else "",
+            "latest": (last.get("message") or "")[:1200],
+            "impacted": [s.get("service_name") or s for s in (e.get("impacted_services") or {}).values()] if isinstance(e.get("impacted_services"), dict) else []}
+
+
+def _decode_aws(content):
+    if content[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return json.loads(content.decode("utf-16"))
+    return json.loads(content.decode("utf-8-sig"))
+
+
+def aws_events(days, errors):
+    since = time.time() - days * 86400
+    current, recent = [], []
+    try:
+        r = _http_get("https://health.aws.amazon.com/public/currentevents")
+        r.raise_for_status()
+        for e in _decode_aws(r.content) or []:
+            current.append(_aws_event(e, e.get("service"), True))
+    except Exception as e:
+        errors.append(f"AWS current events: {type(e).__name__}")
+    try:
+        r = _http_get("https://history-events-us-east-1-prod.s3.amazonaws.com/historyevents.json", timeout=40)
+        r.raise_for_status()
+        for key, evs in (_decode_aws(r.content) or {}).items():
+            for e in evs or []:
+                if float(e.get("date") or 0) >= since:
+                    recent.append(_aws_event(e, key, False))
+    except Exception as e:
+        errors.append(f"AWS event history: {type(e).__name__}")
+    cur_ids = {c["id"] for c in current}
+    recent = [x for x in recent if x["id"] not in cur_ids]
+    current.sort(key=lambda x: x["updated"], reverse=True)
+    recent.sort(key=lambda x: x["started"], reverse=True)
+    return {"current": current, "recent": recent}
+
+
+def oci_events(days, errors):
+    base = "https://ocistatus.oraclecloud.com/api/v2"
+    names, issues, incidents = {}, [], []
+    try:
+        r = _http_get(f"{base}/components.json")
+        r.raise_for_status()
+        for reg in r.json().get("regionHealthReports") or []:
+            names[reg.get("regionName")] = reg.get("regionCanonicalName")
+            for svc in reg.get("serviceHealthReports") or []:
+                if svc.get("serviceStatus") != "NormalPerformance":
+                    issues.append({"region": reg.get("regionCanonicalName"), "region_name": reg.get("regionName"),
+                                   "service": svc.get("serviceName"), "status": svc.get("serviceStatus"),
+                                   "incidents": [i.get("incidentId") for i in svc.get("incidents") or []]})
+    except Exception as e:
+        errors.append(f"OCI live status: {type(e).__name__}")
+    now = datetime.now(timezone.utc)
+    since = now - timedelta(days=days)
+    months, d = [], now.replace(day=1)
+    while True:
+        months.append(d.strftime("%Y%m"))
+        if d <= since.replace(day=1):
+            break
+        d = (d - timedelta(days=1)).replace(day=1)
+    for m in months:
+        try:
+            r = _http_get(f"{base}/incident-summary/{m}.json")
+            if r.status_code == 404:
+                continue
+            r.raise_for_status()
+            for inc in r.json().get("incidentSummaries") or []:
+                start = inc.get("incidentStartTime") or inc.get("createdTime") or ""
+                if start and start[:10] < since.strftime("%Y-%m-%d"):
+                    continue
+                imp = inc.get("incidentImpacts") or []
+                regs = sorted({i.get("regionName") for i in imp if i.get("regionName")})
+                incidents.append({"id": inc.get("incidentId"), "title": inc.get("title") or "",
+                                  "status": inc.get("incidentStatus") or "", "start": start, "end": inc.get("incidentEndTime") or "",
+                                  "regions": [{"name": n, "code": names.get(n, "")} for n in regs],
+                                  "services": sorted({i.get("serviceName") for i in imp if i.get("serviceName")}),
+                                  "message": (inc.get("message") or "")[:1500], "impact": (inc.get("customerImpact") or "")[:800],
+                                  "root_cause": (inc.get("rootCause") or "")[:800]})
+        except Exception as e:
+            errors.append(f"OCI incident history {m}: {type(e).__name__}")
+    incidents.sort(key=lambda x: x["start"], reverse=True)
+    return {"current": issues, "incidents": incidents}
+
+
+def security(days):
+    days = max(7, min(int(days or 90), 180))
+    hit = _sec_cache.get(days)
+    if hit and time.time() - hit[0] < SEC_TTL:
+        return hit[1]
+    errors = []
+    out = {"generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "days": days,
+           "oracle_linux": ol_advisories(days, errors), "aws": aws_events(days, errors), "oci": oci_events(days, errors),
+           "errors": errors}
+    _sec_cache[days] = (time.time(), out)
+    return out
+
+
 @functions_framework.http
 def handler(request):
     origin = request.headers.get("Origin", "")
@@ -568,6 +778,12 @@ def handler(request):
                 return (json.dumps({"error": str(e)}), 401, headers)
             out = decisions_list() if body["mode"] == "decisions" else decide(body, claims)
             return (json.dumps(out), 200, headers)
+        if body.get("mode") == "security":
+            try:
+                verify_user(body.get("auth_token"))
+            except AuthError as e:
+                return (json.dumps({"error": str(e)}), 401, headers)
+            return (json.dumps(security(body.get("days"))), 200, headers)
         if body.get("mode") == "recent":
             out = recent(max(1, min(int(body.get("days") or 14), 31)))
         elif body.get("mode") == "inventory":
