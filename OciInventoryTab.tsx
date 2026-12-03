@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { RefreshCw, Search, AlertTriangle, Info, Layers, Server, Trash2 } from 'lucide-react';
 import { withAuth } from './auth';
+import DecisionCell from './DecisionCell';
 
 // OCI inventory: actual billed cost per resource across every tenancy, from the parent
 // tenancy's Usage API via the existing cloudspend-func ({ mode: 'inventory' }).
@@ -291,6 +292,7 @@ export default function OciInventoryTab({ endpoint, cloud = 'oci' }: { endpoint:
                     <th className="py-3 pr-4">Why flagged</th>
                     <th className="py-3 pr-4">Billed</th>
                     <th className="py-3 text-right">{period === 'mtd' ? 'MTD $' : '$ / month'}</th>
+                    <th className="py-3 pl-6">Decision</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -319,6 +321,7 @@ export default function OciInventoryTab({ endpoint, cloud = 'oci' }: { endpoint:
                       </td>
                       <td className="py-4 pr-4 text-xs font-bold text-slate-500 whitespace-nowrap">{f.months_billed ? `${f.months_billed} of last ${fs?.history_months ?? 6} mo` : '—'}</td>
                       <td className="py-4 text-right font-mono font-black text-slate-900 whitespace-nowrap">{money(f.cost)}</td>
+                      <td className="py-4 pl-6"><DecisionCell itemKey={`${cloud}:${f.resource_id}`} label={f.name || f.resource_id} /></td>
                     </tr>
                   ))}
                 </tbody>
@@ -328,6 +331,7 @@ export default function OciInventoryTab({ endpoint, cloud = 'oci' }: { endpoint:
                       {findings.length} finding{findings.length === 1 ? '' : 's'} shown
                     </td>
                     <td className="pt-5 text-right font-mono font-black text-slate-900">{money(findingsTotal)}</td>
+                    <td />
                   </tr>
                 </tfoot>
               </table>
