@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { RefreshCw, Search, AlertTriangle, Server, Trash2, Layers, Info, Settings2 } from 'lucide-react';
 import { withAuth } from './auth';
+import DecisionCell from './DecisionCell';
 
 // Read-only AWS inventory + cleanup scan (Lambda: cloudspend-aws-inventory).
 // The Function URL is NOT stored in this public repo: it is entered once on the tab
@@ -284,6 +285,7 @@ export default function InventoryTab() {
                       <th className="py-3 pr-4">Why flagged → action</th>
                       <th className="py-3 pr-4">Owner / tags</th>
                       <th className="py-3 text-right">Est. $/mo</th>
+                      <th className="py-3 pl-6">Decision</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -308,6 +310,7 @@ export default function InventoryTab() {
                           {labelText(f.labels) && <div className="text-[11px] font-bold text-slate-400">{labelText(f.labels)}</div>}
                         </td>
                         <td className="py-4 text-right font-mono font-black text-slate-900 whitespace-nowrap">{money(f.est_monthly_cost_usd)}</td>
+                        <td className="py-4 pl-6"><DecisionCell itemKey={`aws:${f.resource_id}`} label={f.name || f.resource_id} /></td>
                       </tr>
                     ))}
                   </tbody>
