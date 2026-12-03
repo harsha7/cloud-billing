@@ -10,6 +10,12 @@ Env: BILLING_DATASET = "<project>.<dataset>" (the export table is found automati
 Request body (POST JSON):
   {}                                                -> billing: last 12 full months
   {"mode": "inventory", "period": "last_month"|"mtd"} -> cost per resource
+  {"mode": "decisions", "auth_token": <JumpCloud ID token>} -> shared Keep/Delete decisions
+  {"mode": "decide", "auth_token": ..., "key": "aws:i-0abc", "decision": "keep"|"delete"|"done"|"",
+   "label": "...", "note": "..."}                    -> save one decision (who/when from the token)
+
+Decisions env: DECISIONS_BUCKET = Cloud Storage bucket holding decisions.json
+               JUMPCLOUD_CLIENT_IDS = comma-separated CloudSpend OIDC client IDs (default: both orgs)
 """
 import json
 import os
@@ -455,6 +461,95 @@ def recent(days):
             "warnings": warnings}
 
 
+# ---------- shared cleanup decisions (Keep / Delete / Deleted) ----------
+JC_ISSUER = "https://oauth.id.jumpcloud.com/"
+JC_CLIENT_IDS = [c.strip() for c in os.environ.get(
+    "JUMPCLOUD_CLIENT_IDS", "6632b7c7-f8f7-4a72-8060-a3ef24c697c7,bba53a9d-1ba5-4c39-b2bf-f6b1cc7c23bf").split(",") if c.strip()]
+DECISIONS_BUCKET = os.environ.get("DECISIONS_BUCKET", "")
+DECISIONS_OBJECT = "decisions.json"
+VALID_DECISIONS = {"keep", "delete", "done", ""}
+_jwks = None
+
+
+class AuthError(Exception):
+    pass
+
+
+def verify_user(token):
+    """Checks the JumpCloud ID token (signature, issuer, audience, expiry); returns its claims."""
+    import jwt  # PyJWT[crypto]
+    global _jwks
+    if not token:
+        raise AuthError("sign-in required")
+    if _jwks is None:
+        _jwks = jwt.PyJWKClient(JC_ISSUER + ".well-known/jwks.json", cache_keys=True)
+    try:
+        key = _jwks.get_signing_key_from_jwt(token).key
+        return jwt.decode(token, key, algorithms=["RS256"], audience=JC_CLIENT_IDS, issuer=JC_ISSUER, leeway=60)
+    except Exception as e:
+        raise AuthError(f"sign-in not valid ({type(e).__name__})")
+
+
+def _gcs():
+    import google.auth
+    from google.auth.transport.requests import AuthorizedSession
+    creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/devstorage.read_write"])
+    return AuthorizedSession(creds)
+
+
+def _load_decisions(sess):
+    """Returns (doc, generation). generation 0 = file does not exist yet."""
+    if not DECISIONS_BUCKET:
+        raise RuntimeError("DECISIONS_BUCKET is not set on the function")
+    r = sess.get(f"https://storage.googleapis.com/storage/v1/b/{DECISIONS_BUCKET}/o/{DECISIONS_OBJECT}",
+                 params={"alt": "json"}, timeout=20)
+    if r.status_code == 404:
+        return {"items": {}, "log": []}, 0
+    r.raise_for_status()
+    gen = int(r.json().get("generation", 0))
+    d = sess.get(f"https://storage.googleapis.com/storage/v1/b/{DECISIONS_BUCKET}/o/{DECISIONS_OBJECT}",
+                 params={"alt": "media", "generation": gen}, timeout=20)
+    d.raise_for_status()
+    doc = d.json() if d.content else {}
+    doc.setdefault("items", {})
+    doc.setdefault("log", [])
+    return doc, gen
+
+
+def decisions_list():
+    doc, _ = _load_decisions(_gcs())
+    return {"items": doc["items"]}
+
+
+def decide(body, claims):
+    key = str(body.get("key") or "").strip()
+    decision = str(body.get("decision") or "").strip().lower()
+    if not key or len(key) > 400 or ":" not in key:
+        raise ValueError("key must look like '<cloud>:<resource id>'")
+    if decision not in VALID_DECISIONS:
+        raise ValueError("decision must be keep, delete, done or empty")
+    who = claims.get("email") or claims.get("preferred_username") or claims.get("sub")
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    sess = _gcs()
+    for _ in range(6):  # retry if someone else saved at the same moment
+        doc, gen = _load_decisions(sess)
+        before = doc["items"].get(key, {}).get("decision", "")
+        if decision:
+            doc["items"][key] = {"decision": decision, "by": who, "at": now,
+                                 "label": str(body.get("label") or "")[:300], "note": str(body.get("note") or "")[:500]}
+        else:
+            doc["items"].pop(key, None)
+        doc["log"] = (doc["log"] + [{"key": key, "from": before, "to": decision, "by": who, "at": now}])[-2000:]
+        r = sess.post(f"https://storage.googleapis.com/upload/storage/v1/b/{DECISIONS_BUCKET}/o",
+                      params={"uploadType": "media", "name": DECISIONS_OBJECT, "ifGenerationMatch": gen},
+                      data=json.dumps(doc), headers={"Content-Type": "application/json"}, timeout=20)
+        if r.status_code == 412:
+            continue
+        r.raise_for_status()
+        return {"key": key, "item": doc["items"].get(key)}
+    raise RuntimeError("could not save the decision, please try again")
+
+
 @functions_framework.http
 def handler(request):
     origin = request.headers.get("Origin", "")
@@ -466,6 +561,13 @@ def handler(request):
     headers = dict(cors, **{"Content-Type": "application/json"})
     try:
         body = request.get_json(silent=True) or {}
+        if body.get("mode") in ("decisions", "decide"):
+            try:
+                claims = verify_user(body.get("auth_token"))
+            except AuthError as e:
+                return (json.dumps({"error": str(e)}), 401, headers)
+            out = decisions_list() if body["mode"] == "decisions" else decide(body, claims)
+            return (json.dumps(out), 200, headers)
         if body.get("mode") == "recent":
             out = recent(max(1, min(int(body.get("days") or 14), 31)))
         elif body.get("mode") == "inventory":
